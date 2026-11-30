@@ -21,7 +21,9 @@
  * To understand everything else, start reading main().
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <locale.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -289,6 +291,7 @@ static void zoom(const Arg *arg);
 static void xresload(const XResPref *resource);
 static void xresupdate(void);
 static void xresreload(const Arg *arg);
+static void sigusr1(int unused);
 
 static pid_t getparentprocess(pid_t p);
 static int isdescprocess(pid_t p, pid_t c);
@@ -336,6 +339,7 @@ static Drw *drw;
 static Monitor *mons, *selmon;
 static Window root, wmcheckwin;
 static XrmDatabase xrdb = NULL;
+static int sigpipe[2] = { -1, -1 }; /* self-pipe: SIGUSR1 -> event loop */
 
 static xcb_connection_t *xcon;
 
@@ -1732,11 +1736,32 @@ void
 run(void)
 {
 	XEvent ev;
+	char buf[64];
+	struct pollfd pfd[2] = {
+		{ .fd = ConnectionNumber(dpy), .events = POLLIN },
+		{ .fd = sigpipe[0],            .events = POLLIN },
+	};
+
 	/* main event loop */
 	XSync(dpy, False);
-	while (running && !XNextEvent(dpy, &ev))
-		if (handler[ev.type])
-			handler[ev.type](&ev); /* call handler */
+	while (running) {
+		if (XPending(dpy)) {
+			XNextEvent(dpy, &ev);
+			if (handler[ev.type])
+				handler[ev.type](&ev); /* call handler */
+			continue;
+		}
+		if (poll(pfd, 2, -1) == -1) {
+			if (errno == EINTR)
+				continue;
+			die("poll:");
+		}
+		if (pfd[1].revents & POLLIN) {
+			/* SIGUSR1 received: drain the pipe and reload Xresources */
+			while (read(sigpipe[0], buf, sizeof buf) > 0);
+			xresreload(NULL);
+		}
+	}
 }
 
 void
@@ -1915,6 +1940,18 @@ setup(void)
 
 	/* clean up any zombies (inherited from .xinitrc etc) immediately */
 	while (waitpid(-1, NULL, WNOHANG) > 0);
+
+	/* reload Xresources on SIGUSR1 (e.g. `pkill -USR1 -x dwm`) */
+	if (pipe(sigpipe) == -1)
+		die("pipe:");
+	for (i = 0; i < 2; i++)
+		if (fcntl(sigpipe[i], F_SETFD, FD_CLOEXEC) == -1
+		|| fcntl(sigpipe[i], F_SETFL, O_NONBLOCK) == -1)
+			die("fcntl:");
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_RESTART;
+	sa.sa_handler = sigusr1;
+	sigaction(SIGUSR1, &sa, NULL);
 
 	/* init screen */
 	screen = DefaultScreen(dpy);
@@ -2880,6 +2917,16 @@ xresupdate(void)
 		}
 	}
 	XCloseDisplay(display);
+}
+
+void
+sigusr1(int unused)
+{
+	int saved = errno;
+
+	/* only async-signal-safe work here; the event loop does the reload */
+	if (write(sigpipe[1], "", 1) == -1) { /* pipe full: reload already pending */ }
+	errno = saved;
 }
 
 void
